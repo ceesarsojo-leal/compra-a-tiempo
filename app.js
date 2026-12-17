@@ -37,7 +37,7 @@
      como secreto en Supabase (ver README de la Etapa 2).
      Para activarla: genera el par de llaves, guarda la privada como
      secreto en Supabase y pega aquí la pública en lugar del marcador. */
-  var VAPID_PUBLIC_KEY = window.COMPRA_VAPID_PUBLIC_KEY || "PON_AQUI_LA_CLAVE_PUBLICA_VAPID";
+  var VAPID_PUBLIC_KEY = window.COMPRA_VAPID_PUBLIC_KEY || "BJtfcUpYS1wTuURDpQhxhJMSzRjGhiJtYIpTsWDtwO521Z6YebMPPN7QbaW9cTUqvec_VbKhYSrEcus4T69iMd4";
   var VAPID_OK = VAPID_PUBLIC_KEY.indexOf("PON_AQUI") === -1 && VAPID_PUBLIC_KEY.length > 40;
 
   /* ---------------------------------------------------------------- utilidades */

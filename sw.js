@@ -2,7 +2,7 @@
    Etapa 2: avisos tipo alerta en la pantalla del teléfono (Web Push).
    El aviso llega como mensaje aunque la app esté cerrada, si la persona
    activó los avisos y el envío diario de Supabase está encendido. */
-var CACHE = "compra-a-tiempo-v4";
+var CACHE = "compra-a-tiempo-v5";
 var ARCHIVOS = ["./", "index.html", "styles.css", "app.js", "config.js", "manifest.webmanifest", "compra-claro-icon-192.png", "compra-claro-icon-512.png"];
 self.addEventListener("install", function (e) {
   e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(ARCHIVOS); }).catch(function () { /* sin caché no se rompe */ }));
