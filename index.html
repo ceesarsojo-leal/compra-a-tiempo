@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="es-MX">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Compra a Tiempo · Compra a tiempo, sin prisas y sin estrés</title>
+<meta name="description" content="Compra a Tiempo: te recuerda hacer tus compras antes de la fecha. Fechas importantes, listas de despensa y ofertas de negocios locales con apartado. Compra a tiempo, sin prisas y sin estrés.">
+<meta name="theme-color" content="#c2410c">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="compra-claro-icon-192.png">
+<link rel="apple-touch-icon" href="compra-claro-apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Compra a Tiempo">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="offline" class="offline" hidden>Sin conexión. Algunas cosas no funcionarán hasta que regreses a internet.</div>
+<header class="top">
+  <div class="brand"><span class="logo" aria-hidden="true">🛍️</span><div><strong>Compra a Tiempo</strong><small>Sin prisas · <span id="city">Culiacán</span></small></div></div>
+</header>
+<main id="view" class="view" aria-live="polite"><p class="small">Cargando…</p></main>
+<nav id="tabs" class="tabs" aria-label="Menú principal"></nav>
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+<noscript><p style="padding:16px">Compra a Tiempo necesita JavaScript para funcionar.</p></noscript>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.110.9/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+<script defer src="/_vercel/insights/script.js"></script>
+</body>
+</html>
