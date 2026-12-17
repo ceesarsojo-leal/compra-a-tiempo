@@ -64,3 +64,4 @@ textarea{min-height:80px;resize:vertical}
 .tabs a .ico{display:block;font-size:23px}.tabs a.activo{color:var(--marca)}
 .toasts{position:fixed;left:12px;right:12px;bottom:calc(76px + env(safe-area-inset-bottom));z-index:9;display:grid;gap:8px;pointer-events:none}
 .toast{background:var(--tinta);color:#fff;border-radius:12px;padding:12px 14px;font-weight:600;box-shadow:0 4px 14px #0004}.toast.error{background:var(--rojo)}
+.pill.idea-idea{background:#e8eef3;color:#37485a}.pill.idea-comprado{background:#fff1cc;color:#7a5a00}.pill.idea-envuelto{background:#ffe3c2;color:#9a3412}.pill.idea-entregado{background:#d6f1e2;color:#0f6b38}.pill.acabando{background:#fde0dc;color:#8f2418}

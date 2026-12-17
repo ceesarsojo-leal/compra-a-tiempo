@@ -1,4 +1,4 @@
-/* Compra a Tiempo · v1.0 · app.js
+/* Compra a Tiempo · v2.0 · app.js
  * "Compra a tiempo, sin prisas y sin estrés."
  *
  * PWA sin build (HTML + CSS + JS) con Supabase.
@@ -17,6 +17,11 @@
  * La seguridad real la dan las reglas (RLS) del archivo sql-etapa1.sql.
  * Si la base aún no está configurada, la app abre igual y lo avisa:
  * nunca pantalla en blanco.
+ * Etapa 2: avisos tipo alerta en la pantalla del teléfono (Web Push
+ * para la app instalada + aviso local al abrir como respaldo), ideas
+ * de regalo por persona, calendario de México, despensa inteligente
+ * y apartados con abonos. La privacidad no cambia: la colonia de una
+ * persona solo la ve el negocio donde aparta.
  */
 (function () {
   "use strict";
@@ -27,6 +32,13 @@
   var CONFIG_OK = !!(CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY &&
     String(CFG.SUPABASE_URL).indexOf("PON_AQUI") === -1 &&
     String(CFG.SUPABASE_ANON_KEY).indexOf("PON_AQUI") === -1);
+  /* Clave PÚBLICA VAPID para avisos tipo alerta (Web Push). Es pública,
+     va dentro de la app. La clave PRIVADA nunca va en la app: solo vive
+     como secreto en Supabase (ver README de la Etapa 2).
+     Para activarla: genera el par de llaves, guarda la privada como
+     secreto en Supabase y pega aquí la pública en lugar del marcador. */
+  var VAPID_PUBLIC_KEY = window.COMPRA_VAPID_PUBLIC_KEY || "PON_AQUI_LA_CLAVE_PUBLICA_VAPID";
+  var VAPID_OK = VAPID_PUBLIC_KEY.indexOf("PON_AQUI") === -1 && VAPID_PUBLIC_KEY.length > 40;
 
   /* ---------------------------------------------------------------- utilidades */
   function $(s, r) { return (r || document).querySelector(s); }
@@ -95,6 +107,9 @@
   var TIPO_LISTA_TXT = { fecha: "🎁 Para una fecha", despensa: "🧺 Despensa", hogar: "🏠 Hogar" };
   var ESTADOS_APARTADO = ["apartado", "recogido", "cancelado"];
   var ESTADO_APARTADO_TXT = { apartado: "Apartado", recogido: "Recogido", cancelado: "Cancelado" };
+  var ESTADOS_IDEA = ["idea", "comprado", "envuelto", "entregado"];
+  var ESTADO_IDEA_TXT = { idea: "💡 Idea", comprado: "🛍️ Comprado", envuelto: "🎁 Envuelto", entregado: "✅ Entregado" };
+  var DIAS_AVISO = [30, 15, 7, 1, 0];
 
   /* ---------------------------------------------------------------- lógica pura (probada) */
   function hoyISO() {
@@ -200,6 +215,110 @@
     return Math.round(((antes - precio) / antes) * 100);
   }
 
+  /* ----- Etapa 2: calendario de México, saldo, avisos (lógica pura) ----- */
+  /* Tercer domingo de junio: Día del Padre en México. */
+  function tercerDomingoJunio(anio) {
+    var d = new Date(anio, 5, 1);
+    var primerDomingo = 1 + ((7 - d.getDay()) % 7);
+    return aISO(new Date(anio, 5, primerDomingo + 14));
+  }
+  /* Tercer viernes de noviembre: arranque aproximado del Buen Fin. */
+  function tercerViernesNoviembre(anio) {
+    var d = new Date(anio, 10, 1);
+    var primerViernes = 1 + ((5 - d.getDay() + 7) % 7);
+    return aISO(new Date(anio, 10, primerViernes + 14));
+  }
+  /* Fechas fuertes de México para un año. Las aproximadas se marcan. */
+  function calendarioMexico(anio) {
+    var a = Number(anio) || new Date().getFullYear();
+    return [
+      { clave: "reyes", titulo: "Día de Reyes", tipo: "otro", fecha: a + "-01-06", aproximada: false, nota: "Juguetes y rosca: aparta antes." },
+      { clave: "amor", titulo: "Día del Amor y la Amistad", tipo: "otro", fecha: a + "-02-14", aproximada: false, nota: "Flores y regalos suben ese día." },
+      { clave: "madres", titulo: "Día de las Madres", tipo: "dia_madres", fecha: a + "-05-10", aproximada: false, nota: "La fecha más fuerte: compra con semanas de anticipación." },
+      { clave: "padre", titulo: "Día del Padre", tipo: "otro", fecha: tercerDomingoJunio(a), aproximada: false, nota: "Tercer domingo de junio." },
+      { clave: "clases", titulo: "Regreso a clases", tipo: "regreso_clases", fecha: a + "-08-15", aproximada: true, nota: "Fecha aproximada: mediados de agosto. Útiles y mochilas en preventa salen más baratos." },
+      { clave: "buenfin", titulo: "Buen Fin", tipo: "otro", fecha: tercerViernesNoviembre(a), aproximada: true, nota: "Fecha aproximada: mediados de noviembre. Prepara tu lista y tu presupuesto antes." },
+      { clave: "navidad", titulo: "Navidad", tipo: "navidad", fecha: a + "-12-25", aproximada: false, nota: "Regalos poco a poco desde antes, sin deuda." }
+    ];
+  }
+  /* Próxima vez que cae una fecha del calendario (este año o el que viene). */
+  function proximaDelCalendario(cal, hoy) {
+    var h = soloFecha(hoy) || hoyISO();
+    var anio = Number(h.slice(0, 4));
+    var lista = calendarioMexico(anio).concat(calendarioMexico(anio + 1));
+    var found = null;
+    lista.forEach(function (c) { if (!found && c.clave === cal.clave && c.fecha >= h) found = c; });
+    return found || cal;
+  }
+  function calendarioProximo(hoy) {
+    var h = soloFecha(hoy) || hoyISO();
+    var anio = Number(h.slice(0, 4));
+    var claves = {};
+    return calendarioMexico(anio).concat(calendarioMexico(anio + 1))
+      .filter(function (c) { return c.fecha >= h; })
+      .sort(function (x, y) { return x.fecha < y.fecha ? -1 : 1; })
+      .filter(function (c) { if (claves[c.clave]) return false; claves[c.clave] = 1; return true; });
+  }
+  /* Días que faltan para una fecha guardada, cuidando las que cambian de
+     día cada año (Día del Padre y Buen Fin se recalculan solos). */
+  function diasFaltantesFecha(f, hoy) {
+    if (!f) return null;
+    var h = soloFecha(hoy) || hoyISO();
+    if (f.se_repite_anual && (f.titulo === "Día del Padre" || f.titulo === "Buen Fin")) {
+      var clave = f.titulo === "Día del Padre" ? "padre" : "buenfin";
+      var prox = proximaDelCalendario({ clave: clave }, h);
+      return Math.round((aFecha(prox.fecha).getTime() - aFecha(h).getTime()) / 86400000);
+    }
+    return diasFaltantes(f.fecha, f.se_repite_anual, h);
+  }
+  function proximaFechaDe(f, hoy) {
+    if (!f) return "";
+    var h = soloFecha(hoy) || hoyISO();
+    if (f.se_repite_anual && (f.titulo === "Día del Padre" || f.titulo === "Buen Fin")) {
+      return proximaDelCalendario({ clave: f.titulo === "Día del Padre" ? "padre" : "buenfin" }, h).fecha;
+    }
+    return proximaFecha(f.fecha, f.se_repite_anual, h);
+  }
+  /* Saldo de un apartado con abonos: cuánto falta por pagar. */
+  function saldoApartado(a) {
+    var total = Number(a && a.total || 0);
+    var abonos = Number(a && a.abono_total || 0);
+    return Math.max(0, Math.round((total - abonos) * 100) / 100);
+  }
+  /* Qué avisos tocan hoy: fechas a 30/15/7/1/0 días. Clave única por
+     fecha y día de aviso para no repetir el mismo aviso el mismo día. */
+  function avisosQueTocan(fechas, hoy) {
+    var h = soloFecha(hoy) || hoyISO();
+    var out = [];
+    (fechas || []).forEach(function (f) {
+      var dias = diasFaltantesFecha(f, h);
+      if (dias == null || DIAS_AVISO.indexOf(dias) === -1) return;
+      out.push({
+        fechaId: f.id, titulo: f.titulo, dias: dias,
+        clave: String(f.id) + "|" + dias + "|" + proximaFechaDe(f, h),
+        texto: dias === 0 ? "¡Es hoy: " + f.titulo + "! 🎉" :
+          dias === 1 ? "Mañana es " + f.titulo + ". ¿Ya tienes todo listo?" :
+          "Faltan " + dias + " días para " + f.titulo + ". Compra a tiempo, sin prisas."
+      });
+    });
+    return out;
+  }
+  function siguienteEstadoIdea(estado) {
+    var i = ESTADOS_IDEA.indexOf(estado);
+    return ESTADOS_IDEA[(i + 1) % ESTADOS_IDEA.length];
+  }
+  /* Items para repetir una lista: sin palomita, precio de la última vez. */
+  function itemsParaRepetir(items) {
+    return (items || []).map(function (it) {
+      return {
+        nombre: it.nombre, cantidad: it.cantidad,
+        precio_estimado: Number(it.ultimo_precio || 0) > 0 ? Number(it.ultimo_precio) : Number(it.precio_estimado || 0),
+        ultimo_precio: Number(it.ultimo_precio || 0),
+        comprado: false, se_esta_acabando: false
+      };
+    });
+  }
+
   /* ---------------------------------------------------------------- Supabase */
   var _sb = null;
   function sb() {
@@ -244,8 +363,23 @@
     editarLista: function (id, f) { return q(function (c) { return c.from("listas").update(f).eq("id", id).select().single(); }); },
     borrarLista: function (id) { return q(function (c) { return c.from("listas").delete().eq("id", id); }); },
     itemsDeListas: function (uid) { return q(function (c) { return c.from("lista_items").select("*").eq("usuario_id", uid).order("creado_en").limit(1000); }); },
-    crearItem: function (f) { return q(function (c) { return c.from("lista_items").insert(f).select().single(); }); },
-    editarItem: function (id, f) { return q(function (c) { return c.from("lista_items").update(f).eq("id", id).select().single(); }); },
+    crearItem: function (f) { return q(async function (c) {
+      var r = await c.from("lista_items").insert(f).select().single();
+      if (r.error && /se_esta_acabando|ultimo_precio|column/i.test(String(r.error.message || ""))) {
+        var copia = Object.assign({}, f); delete copia.se_esta_acabando; delete copia.ultimo_precio;
+        return c.from("lista_items").insert(copia).select().single();
+      }
+      return r;
+    }); },
+    editarItem: function (id, f) { return q(async function (c) {
+      var r = await c.from("lista_items").update(f).eq("id", id).select().single();
+      if (r.error && /se_esta_acabando|ultimo_precio|column/i.test(String(r.error.message || ""))) {
+        var copia = Object.assign({}, f); delete copia.se_esta_acabando; delete copia.ultimo_precio;
+        if (!Object.keys(copia).length) return r;
+        return c.from("lista_items").update(copia).eq("id", id).select().single();
+      }
+      return r;
+    }); },
     borrarItem: function (id) { return q(function (c) { return c.from("lista_items").delete().eq("id", id); }); },
 
     negociosPublicos: function () { return q(function (c) { return c.from("negocios").select("*").eq("aprobado", true).eq("pausado", false).eq("activo", true).order("nombre"); }); },
@@ -270,13 +404,29 @@
        solo la ve el negocio donde apartó, y nadie más. */
     apartadosTodos: function () { return q(function (c) { return c.rpc("apartados_admin"); }); },
     apartadosPorColonia: function () { return q(function (c) { return c.rpc("apartados_por_colonia"); }); },
-    estadoApartado: function (id, estado) { return q(function (c) { return c.from("apartados").update({ estado: estado }).eq("id", id).select().single(); }); }
+    estadoApartado: function (id, estado) { return q(function (c) { return c.from("apartados").update({ estado: estado }).eq("id", id).select().single(); }); },
+    editarApartado: function (id, f) { return q(function (c) { return c.from("apartados").update(f).eq("id", id).select().single(); }); },
+
+    /* Etapa 2: personas e ideas de regalo. Solo las ve su dueño. */
+    misPersonas: function (uid) { return q(function (c) { return c.from("personas_regalo").select("*").eq("usuario_id", uid).order("nombre").limit(200); }); },
+    crearPersona: function (f) { return q(function (c) { return c.from("personas_regalo").insert(f).select().single(); }); },
+    editarPersona: function (id, f) { return q(function (c) { return c.from("personas_regalo").update(f).eq("id", id).select().single(); }); },
+    borrarPersona: function (id) { return q(function (c) { return c.from("personas_regalo").delete().eq("id", id); }); },
+    misIdeas: function (uid) { return q(function (c) { return c.from("ideas_regalo").select("*").eq("usuario_id", uid).order("creado_en", { ascending: false }).limit(500); }); },
+    crearIdea: function (f) { return q(function (c) { return c.from("ideas_regalo").insert(f).select().single(); }); },
+    editarIdea: function (id, f) { return q(function (c) { return c.from("ideas_regalo").update(f).eq("id", id).select().single(); }); },
+    borrarIdea: function (id) { return q(function (c) { return c.from("ideas_regalo").delete().eq("id", id); }); },
+
+    /* Etapa 2: suscripción de avisos tipo alerta de este teléfono. */
+    guardarSuscripcion: function (f) { return q(function (c) {
+      return c.from("push_suscripciones").upsert(f, { onConflict: "endpoint" }).select().single();
+    }); }
   };
 
   /* ---------------------------------------------------------------- estado */
   var S = {
     user: null, perfil: null, miNegocio: null,
-    fechas: [], listas: [], items: [],
+    fechas: [], listas: [], items: [], personas: [], ideas: [],
     negocios: [], ofertas: [], misApartados: [],
     misOfertas: [], apartadosRecibidos: [],
     admNegocios: [], admOfertas: [], admApartados: [], admConteo: [], admColonias: [],
@@ -300,7 +450,7 @@
   }
 
   /* ---------------------------------------------------------------- router */
-  var RUTAS = ["inicio", "fechas", "listas", "lista", "ofertas", "mis-apartados",
+  var RUTAS = ["inicio", "fechas", "listas", "lista", "regalos", "ofertas", "mis-apartados",
     "mi-negocio", "registro", "login", "olvide", "nueva-clave", "admin", "cuenta", "guia", "privacidad"];
   function parseHash() {
     var h = (window.location.hash || "#/inicio").replace(/^#\/?/, "");
@@ -380,8 +530,8 @@
     return '<p class="meta">🐷 <b>Plan poco a poco:</b> ' + esc(t) + "</p>";
   }
   function cardFecha(f) {
-    var dias = diasFaltantes(f.fecha, f.se_repite_anual);
-    var prox = proximaFecha(f.fecha, f.se_repite_anual);
+    var dias = diasFaltantesFecha(f);
+    var prox = proximaFechaDe(f);
     return '<div class="card"><div class="row space"><h3>' + esc(TIPO_FECHA_TXT[f.tipo] || "📌") + " · " + esc(f.titulo) + "</h3>" + semaforoHTML(dias) + "</div>" +
       '<p class="meta">📅 ' + esc(fechaBonita(prox)) + (f.se_repite_anual ? " · se repite cada año" : "") + "</p>" +
       '<p><span class="dias">' + esc(diasTxt(dias)) + "</span>" +
@@ -434,13 +584,241 @@
     return h + "</div>";
   }
 
+  /* ---------------------------------------------------------------- avisos tipo alerta */
+  /* Cesar pidió que el aviso llegue como mensaje o alerta en la pantalla
+     del teléfono, tipo WhatsApp. Eso es Web Push: necesita la app
+     instalada, permiso de la persona y el envío diario desde Supabase
+     (función enviar-avisos, ver README). Como respaldo, al abrir la app
+     también se muestra la alerta local, sin repetirla el mismo día. */
+  function avisosSoportados() {
+    return typeof window !== "undefined" && "Notification" in window &&
+      "serviceWorker" in navigator && "PushManager" in window;
+  }
+  function permisoAvisos() {
+    try { return ("Notification" in window) ? Notification.permission : "sin-soporte"; }
+    catch (e) { return "sin-soporte"; }
+  }
+  function urlBase64AUint8(base64) {
+    var relleno = "=".repeat((4 - (base64.length % 4)) % 4);
+    var b64 = (base64 + relleno).replace(/-/g, "+").replace(/_/g, "/");
+    var crudo = window.atob(b64);
+    var out = new Uint8Array(crudo.length);
+    for (var i = 0; i < crudo.length; i++) out[i] = crudo.charCodeAt(i);
+    return out;
+  }
+  function claveABase64Url(buffer) {
+    var bytes = new Uint8Array(buffer), bin = "";
+    bytes.forEach(function (b) { bin += String.fromCharCode(b); });
+    return window.btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  /* Al abrir la app: alerta local de respaldo, una vez por aviso por día. */
+  async function mostrarAvisosLocales(fechas) {
+    try {
+      if (!S.user || esAdmin() || permisoAvisos() !== "granted") return 0;
+      var tocan = avisosQueTocan(fechas && fechas.length ? fechas : S.fechas);
+      if (!tocan.length) return 0;
+      var vistos = {};
+      try { vistos = JSON.parse(window.localStorage.getItem("compra-avisos-vistos") || "{}"); } catch (e) { vistos = {}; }
+      var hoy = hoyISO(), mostrados = 0;
+      var reg = null;
+      try { reg = await navigator.serviceWorker.getRegistration(); } catch (e) { reg = null; }
+      for (var i = 0; i < tocan.length; i++) {
+        var a = tocan[i];
+        if (vistos[a.clave] === hoy) continue;
+        var opciones = {
+          body: a.texto, icon: "compra-claro-icon-192.png",
+          badge: "compra-claro-icon-192.png", tag: "compra-" + a.clave,
+          data: { url: "./#/fechas" }
+        };
+        if (reg && reg.showNotification) await reg.showNotification("🛍️ Compra a Tiempo", opciones);
+        else if ("Notification" in window) new Notification("🛍️ Compra a Tiempo", opciones);
+        vistos[a.clave] = hoy; mostrados++;
+      }
+      try { window.localStorage.setItem("compra-avisos-vistos", JSON.stringify(vistos)); } catch (e) { /* ok */ }
+      return mostrados;
+    } catch (e) { return 0; }
+  }
+  /* Botón «Activar avisos»: permiso + suscripción push de este teléfono. */
+  async function activarAvisos() {
+    if (!S.user) { toast("Entra con tu cuenta para activar los avisos.", true); return; }
+    if (!avisosSoportados()) {
+      toast("Este navegador no deja avisos tipo alerta. Instala la app desde Chrome y vuelve a intentarlo.", true);
+      return;
+    }
+    var permiso = permisoAvisos();
+    if (permiso === "default") {
+      try { permiso = await Notification.requestPermission(); } catch (e) { permiso = "denied"; }
+    }
+    if (permiso !== "granted") {
+      toast("Los avisos quedaron bloqueados. Actívalos en los ajustes del navegador para esta app.", true);
+      render(); return;
+    }
+    await mostrarAvisosLocales(S.fechas);
+    if (!VAPID_OK) {
+      toast("Avisos activados en este teléfono 🔔 Llegarán al abrir la app. Para que lleguen aunque esté cerrada falta terminar la conexión de envío (ver README).");
+      render(); return;
+    }
+    try {
+      var reg = await navigator.serviceWorker.ready;
+      var sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64AUint8(VAPID_PUBLIC_KEY)
+        });
+      }
+      var r = await DB.guardarSuscripcion({
+        usuario_id: S.user.id, endpoint: sub.endpoint,
+        p256dh: claveABase64Url(sub.getKey("p256dh")),
+        auth: claveABase64Url(sub.getKey("auth"))
+      });
+      if (r.error) { toast("Permiso dado, pero no se pudo guardar este teléfono para los avisos. Intenta de nuevo.", true); return; }
+      try { window.localStorage.setItem("compra-avisos-push", "1"); } catch (e) { /* ok */ }
+      toast("¡Avisos activados! 🔔 Te llegarán como alerta en la pantalla, aunque la app esté cerrada.");
+    } catch (e) {
+      toast("No se pudo activar el aviso tipo alerta en este teléfono. Al abrir la app sí te avisaremos.", true);
+    }
+    render();
+  }
+  function avisosHTML() {
+    if (!S.user || esAdmin()) return "";
+    var permiso = permisoAvisos();
+    var pushListo = false;
+    try { pushListo = window.localStorage.getItem("compra-avisos-push") === "1"; } catch (e) { pushListo = false; }
+    var estado = !avisosSoportados()
+      ? "Este navegador no deja avisos tipo alerta. Instala la app desde Chrome (Añadir a pantalla principal) para recibirlos como mensaje en tu pantalla."
+      : permiso === "granted" && pushListo && VAPID_OK
+        ? "✅ Avisos activados: te llegarán como alerta en la pantalla de tu teléfono, aunque la app esté cerrada, a los 30, 15, 7, 1 y 0 días de cada fecha."
+        : permiso === "granted"
+          ? "🔔 Permiso dado: al abrir la app te mostramos la alerta en la pantalla. Para que llegue como mensaje aunque la app esté cerrada, toca el botón y termina la activación."
+          : permiso === "denied"
+            ? "Los avisos están bloqueados en este navegador. Actívalos en los ajustes del sitio para recibir la alerta."
+            : "Activa los avisos y te llegarán como mensaje o alerta en la pantalla de tu teléfono, tipo WhatsApp, a los 30, 15, 7, 1 y 0 días de cada fecha. Mejor con la app instalada.";
+    return '<div class="card"><h3>🔔 Avisos tipo alerta</h3><p class="meta">' + estado + "</p>" +
+      (permiso !== "denied" && avisosSoportados()
+        ? '<p><button class="btn btn-primary btn-block" data-act="activar-avisos">🔔 Activar avisos</button></p>' : "") +
+      "</div>";
+  }
+
+  /* ---------------------------------------------------------------- calendario de México */
+  function calendarioHTML() {
+    var proximas = calendarioProximo();
+    var h = "<h2>🇲🇽 Calendario de México</h2>" +
+      '<p class="sub">Las fechas fuertes del año. Agrégalas a tus fechas con tu presupuesto y te avisamos antes, poco a poco.</p>';
+    h += proximas.map(function (c) {
+      var dias = diasFaltantes(c.fecha, false);
+      var yaEsta = S.fechas.some(function (f) { return f.titulo === c.titulo; });
+      return '<div class="card"><div class="row space"><h3>' + esc(TIPO_FECHA_TXT[c.tipo] || "📌") + " · " + esc(c.titulo) + "</h3>" + semaforoHTML(dias) + "</div>" +
+        '<p class="meta">📅 ' + esc(fechaBonita(c.fecha)) + (c.aproximada ? " (fecha aproximada)" : "") + " · " + esc(diasTxt(dias)) + "</p>" +
+        '<p class="meta">' + esc(c.nota) + "</p>" +
+        (yaEsta
+          ? '<p class="meta">✅ Ya está en tus fechas.</p>'
+          : '<form data-form="agregar-calendario" data-clave="' + esc(c.clave) + '" novalidate>' +
+            campo("cal-pres-" + c.clave, "Presupuesto pensado ($)", 'name="presupuesto" type="number" inputmode="decimal" min="0" step="1" placeholder="Ej. 1500"', "") +
+            '<button class="btn btn-primary btn-block" type="submit"' + (CONFIG_OK ? "" : " disabled") + ">➕ Agregar a mis fechas</button></form>") +
+        "</div>";
+    }).join("");
+    return h;
+  }
+
+  /* ---------------------------------------------------------------- vista: personas e ideas */
+  function ideasDe(personaId) {
+    return S.ideas.filter(function (i) { return String(i.persona_id) === String(personaId); });
+  }
+  function formPersona(p) {
+    p = p || {};
+    return '<form data-form="' + (p.id ? "editar-persona" : "crear-persona") + '" data-id="' + esc(p.id || "") + '" novalidate>' +
+      campo("pe-nombre", '¿Para quién es? <span class="req">*</span>', 'name="nombre" required maxlength="80" placeholder="Ej. Mamá, mi hija Ana…"', p.nombre) +
+      campo("pe-relacion", "Relación", 'name="relacion" maxlength="60" placeholder="Ej. Mamá, esposa, amigo…"', p.relacion) +
+      campo("pe-gustos", "Qué le gusta", 'name="gustos" maxlength="160" placeholder="Ej. Perfume dulce, flores, libros…"', p.gustos) +
+      campo("pe-tallas", "Tallas y datos útiles", 'name="tallas" maxlength="120" placeholder="Ej. Blusa M, zapato 24…"', p.tallas) +
+      '<div class="field"><label for="pe-notas">Notas</label><textarea id="pe-notas" name="notas" maxlength="200" placeholder="Lo que mencionó que quiere…">' + esc(p.notas || "") + "</textarea></div>" +
+      '<button class="btn btn-primary btn-block" type="submit"' + (CONFIG_OK ? "" : " disabled") + ">" +
+      (p.id ? "Guardar cambios" : "Guardar persona") + "</button></form>" +
+      (p.id ? '<p><a class="btn btn-ghost btn-block" href="#/regalos">Cancelar edición</a></p>' : "");
+  }
+  function formIdea(idea) {
+    idea = idea || {};
+    var opciones = S.personas.map(function (p) { return p.id; });
+    var textos = {};
+    S.personas.forEach(function (p) { textos[p.id] = p.nombre; });
+    return '<form data-form="' + (idea.id ? "editar-idea" : "crear-idea") + '" data-id="' + esc(idea.id || "") + '" novalidate>' +
+      selectCampo("id-persona", "¿Para quién?", opciones, textos, idea.persona_id || (S.personas[0] && S.personas[0].id)) +
+      campo("id-titulo", 'Idea de regalo <span class="req">*</span>', 'name="titulo" required maxlength="100" placeholder="Ej. Perfume, mochila, cena…"', idea.titulo) +
+      campo("id-precio", "Precio estimado ($)", 'name="precio_estimado" type="number" inputmode="decimal" min="0" step="1" placeholder="Ej. 600"', idea.precio_estimado) +
+      selectCampo("id-estado", "Estado", ESTADOS_IDEA, ESTADO_IDEA_TXT, idea.estado || "idea") +
+      campo("id-fecha", "¿Para qué día?", 'name="fecha_objetivo" type="date"', soloFecha(idea.fecha_objetivo)) +
+      '<div class="field"><label for="id-notas">Notas</label><textarea id="id-notas" name="notas" maxlength="200" placeholder="Dónde lo viste, color, talla…">' + esc(idea.notas || "") + "</textarea></div>" +
+      '<button class="btn btn-primary btn-block" type="submit"' + (CONFIG_OK ? "" : " disabled") + ">" +
+      (idea.id ? "Guardar cambios" : "Guardar idea") + "</button></form>" +
+      (idea.id ? '<p><a class="btn btn-ghost btn-block" href="#/regalos">Cancelar edición</a></p>' : "");
+  }
+  function cardIdea(i) {
+    var dias = i.fecha_objetivo ? diasFaltantes(i.fecha_objetivo, false) : null;
+    return '<div class="card"><div class="row space"><b>' + esc(i.titulo) + '</b>' +
+      '<span class="pill idea-' + esc(i.estado) + '">' + esc(ESTADO_IDEA_TXT[i.estado] || i.estado) + "</span></div>" +
+      (Number(i.precio_estimado || 0) > 0 ? '<p class="meta">💰 Estimado: <b>' + pesos(i.precio_estimado) + "</b></p>" : "") +
+      (i.fecha_objetivo ? '<p class="meta">📅 Para el ' + esc(fechaBonita(i.fecha_objetivo)) + " · " + esc(diasTxt(dias)) + "</p>" : "") +
+      (i.notas ? '<p class="meta">📝 ' + esc(i.notas) + "</p>" : "") +
+      '<div class="row acciones">' +
+      '<button class="btn btn-sm btn-verde" data-act="estado-idea" data-id="' + esc(i.id) + '">➡️ Marcar: ' + esc(ESTADO_IDEA_TXT[siguienteEstadoIdea(i.estado)]) + "</button>" +
+      '<a class="btn btn-sm" href="#/regalos/idea:' + esc(i.id) + '">✏️ Editar</a>' +
+      '<button class="btn btn-sm btn-danger" data-act="borrar-idea" data-id="' + esc(i.id) + '">Borrar</button></div></div>';
+  }
+  function viewRegalos() {
+    var h = "<h1>🎁 Personas e ideas de regalo</h1>" + bannerDB();
+    if (!S.user) {
+      return h + '<p class="sub">Entra con tu cuenta para guardar ideas de regalo por persona, con gustos, tallas y qué ya le regalaste.</p>' +
+        '<p><a class="btn btn-primary btn-block" href="#/registro/cliente">Crear mi cuenta</a></p>' +
+        '<p><a class="btn btn-ghost btn-block" href="#/login">Ya tengo cuenta · Entrar</a></p>';
+    }
+    if (esAdmin()) return h + '<p class="sub">Como fundador ves la app desde <a href="#/admin">Gestión</a>.</p>';
+    h += '<p class="sub">Apunta la idea cuando la veas, no el día de la fecha. Marca comprado, envuelto y entregado con un toque.</p>';
+    var editPersona = null, editIdea = null;
+    if (S.param && String(S.param).indexOf("idea:") === 0) {
+      var iid = String(S.param).slice(5);
+      S.ideas.forEach(function (i) { if (String(i.id) === iid) editIdea = i; });
+    } else if (S.param) {
+      S.personas.forEach(function (p) { if (String(p.id) === String(S.param)) editPersona = p; });
+    }
+    h += "<h2>" + (editPersona ? "✏️ Editar persona" : "➕ Agregar una persona") + "</h2>" + formPersona(editPersona);
+    if (S.personas.length) {
+      h += "<h2>" + (editIdea ? "✏️ Editar idea" : "💡 Nueva idea de regalo") + "</h2>" + formIdea(editIdea);
+    }
+    h += "<h2>🎁 Tus personas (" + S.personas.length + ")</h2>";
+    if (S.cargando && !S.personas.length) h += '<p class="small">Cargando…</p>';
+    else if (!S.personas.length) h += vacio("🎁", "Aún no agregas personas", "Agrega a mamá, tu pareja, tus hijos… y guarda ideas para cada quien.");
+    else {
+      h += S.personas.map(function (p) {
+        var ideas = ideasDe(p.id);
+        var vivas = ideas.filter(function (i) { return i.estado !== "entregado"; });
+        var historial = ideas.filter(function (i) { return i.estado === "entregado"; });
+        var totalIdeas = vivas.reduce(function (sum, i) { return sum + Number(i.precio_estimado || 0); }, 0);
+        return '<div class="card"><div class="row space"><h3>🎁 ' + esc(p.nombre) + "</h3>" +
+          (p.relacion ? '<span class="pill">' + esc(p.relacion) + "</span>" : "") + "</div>" +
+          (p.gustos ? '<p class="meta">❤️ Le gusta: ' + esc(p.gustos) + "</p>" : "") +
+          (p.tallas ? '<p class="meta">📏 Tallas y datos: ' + esc(p.tallas) + "</p>" : "") +
+          (p.notas ? '<p class="meta">📝 ' + esc(p.notas) + "</p>" : "") +
+          '<p class="meta">' + vivas.length + " idea(s) en camino" +
+          (totalIdeas > 0 ? " · estimado <b>" + pesos(totalIdeas) + "</b>" : "") + "</p>" +
+          '<div class="row acciones"><a class="btn btn-sm" href="#/regalos/' + esc(p.id) + '">✏️ Editar persona</a>' +
+          '<button class="btn btn-sm btn-danger" data-act="borrar-persona" data-id="' + esc(p.id) + '">Borrar</button></div></div>' +
+          vivas.map(cardIdea).join("") +
+          (historial.length
+            ? "<h3>✅ Ya le regalaste</h3>" + historial.map(cardIdea).join("")
+            : "");
+      }).join("");
+    }
+    return h + privacidadHTML();
+  }
+
   /* ---------------------------------------------------------------- vista: inicio */
   function viewInicio() {
     var h = '<div class="hero"><h1>🛍️ ' + esc(APP_NAME) + '</h1><p class="lema">Compra a tiempo, sin prisas y sin estrés.</p>' +
       '<p class="sub">Te recordamos tus compras <b>antes</b> de la fecha, poco a poco, para que no pagues más caro a última hora.</p></div>' + bannerDB();
     h += '<div class="card"><h3>😰 ¿Te suena conocido?</h3>' +
       '<p class="meta">El 23 de diciembre corriendo por el regalo, todo caro y agotado. El cumpleaños que se acordó el mismo día. La despensa cuando ya no hay nada en casa.</p>' +
-      '<p class="meta">El problema no eres tú: es comprar a última hora. Aquí guardas tus fechas y tus listas, y la app te avisa con 30, 15, 7 y 1 día de anticipación, con cuánto guardar cada semana.</p></div>';
+      '<p class="meta">El problema no eres tú: es comprar a última hora. Aquí guardas tus fechas y tus listas, y la app te avisa como alerta en tu pantalla con 30, 15, 7, 1 y 0 días de anticipación, con cuánto guardar cada semana.</p></div>';
     if (!S.user) {
       h += '<p class="row"><a class="btn btn-primary" href="#/registro/cliente">Crear mi cuenta</a> <a class="btn btn-ghost" href="#/login">Entrar</a></p>' +
         '<p><a class="btn btn-ghost btn-block" href="#/registro/negocio">🏪 Tengo un negocio · Registrarme</a></p>';
@@ -462,6 +840,8 @@
             '<p class="meta">Guarda un cumpleaños, Navidad o la quincena y te avisamos antes, con plan de ahorro por semana.</p>' +
             '<p><a class="btn btn-primary btn-block" href="#/fechas">Agregar una fecha</a></p></div>';
         }
+        h += avisosHTML();
+        h += '<p><a class="btn btn-ghost btn-block" href="#/regalos">🎁 Personas e ideas de regalo</a></p>';
         if (esNegocio()) h += '<p><a class="btn btn-primary btn-block" href="#/mi-negocio">🏪 Mi negocio y mis ofertas</a></p>';
       }
     }
@@ -504,12 +884,14 @@
     if (esAdmin()) return h + '<p class="sub">Como fundador ves la app desde <a href="#/admin">Gestión</a>.</p>';
     var editando = null;
     if (S.param) S.fechas.forEach(function (f) { if (String(f.id) === String(S.param)) editando = f; });
-    h += '<p class="sub">Te avisamos con <b>30, 15, 7 y 1 día</b> de anticipación y te decimos cuánto guardar cada semana.</p>';
+    h += '<p class="sub">Te avisamos como <b>alerta en tu pantalla</b> con <b>30, 15, 7, 1 y 0 días</b> de anticipación y te decimos cuánto guardar cada semana.</p>' + avisosHTML();
     h += "<h2>" + (editando ? "✏️ Editar fecha" : "➕ Agregar una fecha") + "</h2>" + formFecha(editando);
     h += "<h2>📅 Tus fechas (" + S.fechas.length + ")</h2>";
     if (S.cargando && !S.fechas.length) h += '<p class="small">Cargando tus fechas…</p>';
     else if (!S.fechas.length) h += vacio("⏰", "Aún no guardas ninguna fecha", "Agrega la primera arriba: un cumpleaños, Navidad, la quincena…");
     else h += ordenarFechas(S.fechas).map(cardFecha).join("");
+    h += calendarioHTML();
+    h += '<p><a class="btn btn-ghost btn-block" href="#/regalos">🎁 Personas e ideas de regalo</a></p>';
     return h;
   }
 
@@ -567,12 +949,18 @@
         return '<div class="item' + (it.comprado ? " comprado" : "") + '">' +
           '<button class="palomita" data-act="toggle-item" data-id="' + esc(it.id) + '" aria-label="Marcar comprado">' + (it.comprado ? "✓" : "") + "</button>" +
           '<div class="crece"><span class="nombre"><b>' + esc(it.nombre) + "</b></span>" +
-          '<p class="meta" style="margin:0">' + esc(it.cantidad) + " × " + pesos(it.precio_estimado) + " = <b>" + pesos(sub) + "</b></p></div>" +
+          (it.se_esta_acabando && !it.comprado ? ' <span class="pill acabando">⚠️ Se está acabando</span>' : "") +
+          '<p class="meta" style="margin:0">' + esc(it.cantidad) + " × " + pesos(it.precio_estimado) + " = <b>" + pesos(sub) + "</b>" +
+          (Number(it.ultimo_precio || 0) > 0 ? " · última vez " + pesos(it.ultimo_precio) : "") + "</p>" +
+          '<div class="row acciones"><button class="btn btn-sm" data-act="toggle-acabando" data-id="' + esc(it.id) + '">' +
+          (it.se_esta_acabando ? "Ya hay suficiente" : "⚠️ Se está acabando") + "</button></div></div>" +
           '<button class="btn btn-sm btn-danger" data-act="borrar-item" data-id="' + esc(it.id) + '">Borrar</button></div>';
       }).join("") + "</div>" +
-        '<p class="small">Toca el círculo para marcar lo ya comprado. Así ves tu avance poco a poco.</p>';
+        '<p class="small">Toca el círculo para marcar lo ya comprado: guardamos el precio como «última vez». Marca «se está acabando» para no quedarte sin lo básico.</p>';
     }
-    h += '<p style="margin-top:16px"><button class="btn btn-danger btn-block" data-act="borrar-lista" data-id="' + esc(l.id) + '">Borrar esta lista</button></p>' +
+    h += '<p style="margin-top:16px"><button class="btn btn-primary btn-block" data-act="repetir-lista" data-id="' + esc(l.id) + '">🔁 Repetir esta lista</button></p>' +
+      '<p class="small">Crea una copia nueva sin palomitas, con el precio de la última vez. Ideal para la despensa de cada quincena.</p>' +
+      '<p><button class="btn btn-danger btn-block" data-act="borrar-lista" data-id="' + esc(l.id) + '">Borrar esta lista</button></p>' +
       '<p><a class="btn btn-ghost btn-block" href="#/listas">← Volver a mis listas</a></p>';
     return h;
   }
@@ -607,6 +995,11 @@
     return '<div class="card"><div class="row space"><b>' + esc(o ? o.titulo : "Apartado") + "</b>" + pillApartado(a.estado) + "</div>" +
       '<p class="meta">🏪 ' + esc(n ? n.nombre : "Negocio") + (n ? " · 📍 " + esc(n.colonia) : "") + "</p>" +
       '<p class="meta">Cantidad: <b>' + esc(a.cantidad) + "</b> · Total: <b>" + pesos(a.total) + "</b> · apartado el " + esc(fechaCorta(a.creado_en)) + "</p>" +
+      (Number(a.abono_total || 0) > 0 || a.fecha_recoger
+        ? '<p class="meta">💵 Abonos: <b>' + pesos(a.abono_total) + "</b> · te falta <b>" + pesos(saldoApartado(a)) + "</b>" +
+          (saldoApartado(a) === 0 ? " ✅ pagado completo" : "") +
+          (a.fecha_recoger ? " · 📅 recoges el " + esc(fechaBonita(a.fecha_recoger)) : "") + "</p>"
+        : "") +
       '<p class="meta">Confirma tu apartado con el negocio por WhatsApp o llamada. El anticipo y el pago se arreglan directo con ellos.</p>' +
       '<div class="row acciones">' +
       (wa ? '<a class="btn btn-sm" href="' + esc(wa) + '" target="_blank" rel="noopener">💬 WhatsApp al negocio</a>' : "") +
@@ -700,11 +1093,14 @@
       "<li><b>Plan poco a poco:</b> con tu presupuesto, la app te dice cuánto guardar por semana y por quincena para llegar sin deuda.</li>" +
       "<li><b>Listas:</b> despensa, hogar o para una fecha, con cantidad, precio estimado, palomita de comprado, total y progreso.</li>" +
       "<li><b>Ofertas y apartados:</b> ve ofertas de preventa de negocios locales, aparta y confirma con el negocio por WhatsApp. Sin pago en la app.</li>" +
+      "<li><b>Avisos tipo alerta:</b> como mensaje en la pantalla del teléfono a los 30, 15, 7, 1 y 0 días, con la app instalada y el permiso activado.</li>" +
+      "<li><b>Personas e ideas de regalo:</b> gustos, tallas, ideas con estado idea, comprado, envuelto y entregado, e historial de lo ya regalado.</li>" +
+      "<li><b>Calendario de México:</b> Navidad, Reyes, Madres, Padre, regreso a clases y Buen Fin, listos para agregar.</li>" +
       "<li><b>Cuenta:</b> su nombre, teléfono y colonia. Su rol se muestra como <b>Cliente</b>.</li></ul></div>" +
       '<div class="card"><h3>🏪 Dueño de negocio</h3><p class="meta">El que vende en preventa. Pestañas: Inicio · Fechas · Listas · Mi negocio · Cuenta.</p><ul>' +
       "<li><b>Mi negocio:</b> registra su negocio (queda por aprobar) y lo edita o pausa cuando quiera.</li>" +
       "<li><b>Ofertas de preventa:</b> precio anticipado, precio normal, fecha límite y apartado con anticipo.</li>" +
-      "<li><b>Apartados recibidos:</b> ve quién apartó, con teléfono para llamar o escribir por WhatsApp, y marca recogido o cancelado.</li>" +
+      "<li><b>Apartados recibidos:</b> ve quién apartó, con teléfono para llamar o escribir por WhatsApp, registra abonos y fecha de recoger, y marca recogido o cancelado.</li>" +
       "<li><b>También es persona:</b> puede usar sus fechas y listas como cualquier cliente.</li>" +
       "<li><b>Cuenta:</b> sus datos. Su rol se muestra como <b>Dueño</b>.</li></ul></div>" +
       '<div class="card"><h3>🛠️ Administrador — Dueño de la app</h3><p class="meta">El fundador. Ve y gestiona todo, pero no es un negocio. Pestañas: Inicio · Gestión · Cuenta.</p><ul>' +
@@ -736,6 +1132,7 @@
         campo("e-colonia", 'Colonia <span class="req">*</span>', 'name="colonia" required maxlength="80"', p.colonia) +
         '<button class="btn btn-primary btn-block" type="submit">Guardar mis datos</button></form>';
     }
+    h += avisosHTML();
     if (S.instalar) h += '<p style="margin-top:12px"><button class="btn btn-ghost btn-block" data-act="instalar">📲 Instalar Compra a Tiempo</button></p>';
     return h + privacidadHTML() + pie();
   }
@@ -749,7 +1146,8 @@
       '<p class="sub">Compra a Tiempo · ' + esc(CIUDAD) + " · Última actualización: diciembre de 2026.</p>" +
       '<div class="card"><h3>Qué datos pedimos y para qué</h3>' +
       "<p><b>Clientes:</b> nombre, teléfono y colonia. <b>Tu colonia es privada: nadie la ve, solo el negocio donde apartas</b>, para que sepa de qué colonia viene su cliente y te confirme por teléfono o WhatsApp. Ningún otro cliente la ve, nunca aparece en listas ni ofertas, y en la gestión de la app solo se ven conteos por colonia, sin nombres ni teléfonos.</p>" +
-      "<p><b>Tus fechas y tus listas</b> son solo tuyas: ningún negocio ni otro cliente las ve.</p>" +
+      "<p><b>Tus fechas, tus listas, tus personas e ideas de regalo</b> son solo tuyas: ningún negocio ni otro cliente las ve.</p>" +
+      "<p><b>Avisos tipo alerta:</b> si los activas, guardamos solo el código de aviso de tu teléfono para mandarte la alerta de tus fechas. No guardamos tu ubicación.</p>" +
       "<p><b>Dueños de negocios:</b> nombre del negocio, giro, teléfono, colonia y dirección. Solo se usan para publicar tu negocio y tus ofertas.</p>" +
       "<p><b>Cuenta:</b> tu correo y tu contraseña. La contraseña nunca se muestra ni se comparte.</p></div>" +
       '<div class="card"><h3>Quién ve tus datos</h3>' +
@@ -796,6 +1194,15 @@
       '<p class="meta">📌 ' + esc(o ? o.titulo : "Oferta") + " · cantidad <b>" + esc(a.cantidad) + "</b> · total <b>" + pesos(a.total) + "</b></p>" +
       (a.colonia_cliente ? '<p class="meta">📍 Viene de la colonia <b>' + esc(a.colonia_cliente) + "</b> (solo tú ves esto)</p>" : "") +
       '<p class="meta">Apartado el ' + esc(fechaCorta(a.creado_en)) + "</p>" +
+      '<p class="meta">💵 Abonos: <b>' + pesos(a.abono_total) + "</b> · falta <b>" + pesos(saldoApartado(a)) + "</b>" +
+      (saldoApartado(a) === 0 && Number(a.total || 0) > 0 ? " ✅ pagado completo" : "") +
+      (a.fecha_recoger ? " · 📅 recoge el " + esc(fechaBonita(a.fecha_recoger)) : "") + "</p>" +
+      (a.estado === "apartado"
+        ? '<form data-form="registrar-abono" data-id="' + esc(a.id) + '" novalidate>' +
+          campo("ab-monto-" + a.id, "Registrar abono ($)", 'name="abono" type="number" inputmode="decimal" min="0" step="1" placeholder="Ej. 100"', "") +
+          campo("ab-fecha-" + a.id, "Fecha de recoger", 'name="fecha_recoger" type="date"', soloFecha(a.fecha_recoger)) +
+          '<button class="btn btn-sm btn-primary" type="submit">💵 Guardar abono</button></form>'
+        : "") +
       '<div class="row acciones">' +
       (telLink(a.telefono_cliente) ? '<a class="btn btn-sm" href="' + esc(telLink(a.telefono_cliente)) + '">📞 ' + esc(telBonito(a.telefono_cliente)) + "</a>" : "") +
       (wa ? '<a class="btn btn-sm" href="' + esc(wa) + '" target="_blank" rel="noopener">💬 WhatsApp</a>' : "") +
@@ -926,6 +1333,7 @@
     nav.innerHTML = tabs.map(function (t) {
       var activo = S.route === t.id ||
         (S.route === "lista" && t.id === "listas") ||
+        (S.route === "regalos" && t.id === "fechas") ||
         (S.route === "mis-apartados" && t.id === "ofertas") ||
         ((S.route === "login" || S.route === "olvide" || S.route === "nueva-clave") && t.id === "cuenta");
       return '<a href="' + t.href + '" class="' + (activo ? "activo" : "") + '"' + (activo ? ' aria-current="page"' : "") +
@@ -934,7 +1342,7 @@
   }
   var VISTAS = {
     inicio: viewInicio, fechas: viewFechas, listas: viewListas, lista: viewLista,
-    ofertas: viewOfertas, "mis-apartados": viewMisApartados, "mi-negocio": viewMiNegocio,
+    ofertas: viewOfertas, "mis-apartados": viewMisApartados, "mi-negocio": viewMiNegocio, regalos: viewRegalos,
     registro: viewRegistro, login: viewLogin, olvide: viewOlvide, "nueva-clave": viewNuevaClave,
     admin: viewAdmin, cuenta: viewCuenta, guia: viewGuia, privacidad: viewPrivacidad
   };
@@ -967,13 +1375,22 @@
         var err = await cargarPublico();
         if (S.user && !esAdmin()) {
           var f = await DB.misFechas(S.user.id); S.fechas = f.data || S.fechas;
+          mostrarAvisosLocales(S.fechas);
         }
         if (err && err.message !== "BASE_NO_ACTIVA") toast("No se pudieron cargar las ofertas", true);
       } else if (r === "fechas") {
         if (!S.user || esAdmin()) { render(); return; }
         S.cargando = true; if (!S.fechas.length) render();
         var f2 = await DB.misFechas(S.user.id);
-        if (f2.error && f2.error.message !== "BASE_NO_ACTIVA") toast("No se pudieron cargar tus fechas", true); else S.fechas = f2.data || [];
+        if (f2.error && f2.error.message !== "BASE_NO_ACTIVA") toast("No se pudieron cargar tus fechas", true);
+        else { S.fechas = f2.data || []; mostrarAvisosLocales(S.fechas); }
+      } else if (r === "regalos") {
+        if (!S.user || esAdmin()) { render(); return; }
+        S.cargando = true; if (!S.personas.length) render();
+        var pe = await DB.misPersonas(S.user.id);
+        var id2 = await DB.misIdeas(S.user.id);
+        if (pe.error && pe.error.message !== "BASE_NO_ACTIVA") toast("No se pudieron cargar tus personas e ideas. ¿Ya corriste el SQL de la Etapa 2?", true);
+        else { S.personas = pe.data || []; S.ideas = id2.data || []; }
       } else if (r === "listas" || r === "lista") {
         if (!S.user || esAdmin()) { render(); return; }
         S.cargando = true; if (!S.listas.length) render();
@@ -1123,10 +1540,72 @@
         var ri = await DB.crearItem({
           lista_id: form.getAttribute("data-lista"), usuario_id: S.user.id,
           nombre: String(d.nombre).trim(), cantidad: Math.max(0.5, num(d.cantidad) || 1),
-          precio_estimado: Math.max(0, num(d.precio_estimado)), comprado: false
+          precio_estimado: Math.max(0, num(d.precio_estimado)), comprado: false,
+          se_esta_acabando: false, ultimo_precio: 0
         });
         if (ri.error) { toast("No se pudo agregar.", true); return; }
         S.items.push(ri.data); render();
+        return;
+      }
+      if (tipo === "agregar-calendario") {
+        var clave = form.getAttribute("data-clave");
+        var cal = null;
+        calendarioProximo().forEach(function (c) { if (c.clave === clave) cal = c; });
+        if (!cal) { toast("No encontramos esa fecha del calendario.", true); return; }
+        var rc = await DB.crearFecha({
+          usuario_id: S.user.id, titulo: cal.titulo, tipo: cal.tipo,
+          fecha: cal.fecha, se_repite_anual: true,
+          presupuesto: Math.max(0, num(d.presupuesto)),
+          notas: cal.aproximada ? "Fecha aproximada del calendario de México." : "Del calendario de México."
+        });
+        if (rc.error) { toast("No se pudo agregar la fecha.", true); return; }
+        toast(cal.titulo + " agregado a tus fechas ⏰ Te avisaremos antes.");
+        cargar();
+        return;
+      }
+      if (tipo === "crear-persona" || tipo === "editar-persona") {
+        if (vacioTxt(d.nombre)) { toast("Escribe para quién es.", true); return; }
+        var filaP = {
+          usuario_id: S.user.id, nombre: String(d.nombre).trim(),
+          relacion: String(d.relacion || "").trim(), gustos: String(d.gustos || "").trim(),
+          tallas: String(d.tallas || "").trim(), notas: String(d.notas || "").trim()
+        };
+        var rp2 = tipo === "crear-persona" ? await DB.crearPersona(filaP) : await DB.editarPersona(form.getAttribute("data-id"), filaP);
+        if (rp2.error) { toast("No se pudo guardar. ¿Ya corriste el SQL de la Etapa 2?", true); return; }
+        toast(tipo === "crear-persona" ? "Persona guardada 🎁" : "Persona actualizada ✅");
+        ir("#/regalos"); cargar();
+        return;
+      }
+      if (tipo === "crear-idea" || tipo === "editar-idea") {
+        if (vacioTxt(d.titulo) || vacioTxt(d.persona)) { toast("Elige la persona y escribe la idea.", true); return; }
+        var filaI = {
+          usuario_id: S.user.id, persona_id: d.persona, titulo: String(d.titulo).trim(),
+          precio_estimado: Math.max(0, num(d.precio_estimado)),
+          estado: ESTADOS_IDEA.indexOf(d.estado) !== -1 ? d.estado : "idea",
+          fecha_objetivo: fechaValida(d.fecha_objetivo) ? soloFecha(d.fecha_objetivo) : null,
+          notas: String(d.notas || "").trim()
+        };
+        var ri2 = tipo === "crear-idea" ? await DB.crearIdea(filaI) : await DB.editarIdea(form.getAttribute("data-id"), filaI);
+        if (ri2.error) { toast("No se pudo guardar la idea. ¿Ya corriste el SQL de la Etapa 2?", true); return; }
+        toast(tipo === "crear-idea" ? "Idea guardada 💡" : "Idea actualizada ✅");
+        ir("#/regalos"); cargar();
+        return;
+      }
+      if (tipo === "registrar-abono") {
+        var ap = null;
+        S.apartadosRecibidos.forEach(function (a) { if (String(a.id) === String(form.getAttribute("data-id"))) ap = a; });
+        if (!ap) { toast("No encontramos ese apartado.", true); return; }
+        var abonoNuevo = Math.min(Number(ap.total || 0),
+          Math.max(0, Number(ap.abono_total || 0) + Math.max(0, num(d.abono))));
+        var rab = await DB.editarApartado(ap.id, {
+          abono_total: abonoNuevo,
+          fecha_recoger: fechaValida(d.fecha_recoger) ? soloFecha(d.fecha_recoger) : (ap.fecha_recoger || null)
+        });
+        if (rab.error) { toast("No se pudo guardar el abono. ¿Ya corriste el SQL de la Etapa 2?", true); return; }
+        ap.abono_total = abonoNuevo;
+        if (fechaValida(d.fecha_recoger)) ap.fecha_recoger = soloFecha(d.fecha_recoger);
+        toast(saldoApartado(ap) === 0 ? "Abono guardado: pagado completo ✅" : "Abono guardado 💵 Falta " + pesos(saldoApartado(ap)) + ".");
+        render();
         return;
       }
       if (tipo === "crear-negocio" || tipo === "editar-negocio") {
@@ -1192,11 +1671,13 @@
     if (act === "salir") {
       var c = sb(); if (c && c.auth) { try { await c.auth.signOut(); } catch (e) { /* ok */ } }
       S.user = null; S.perfil = null; S.miNegocio = null;
-      S.fechas = []; S.listas = []; S.items = []; S.misApartados = []; S.misOfertas = []; S.apartadosRecibidos = [];
+      S.fechas = []; S.listas = []; S.items = []; S.personas = []; S.ideas = [];
+      S.misApartados = []; S.misOfertas = []; S.apartadosRecibidos = [];
       toast("Sesión cerrada. ¡Hasta pronto! 👋");
       ir("#/inicio"); render(); cargar();
       return;
     }
+    if (act === "activar-avisos") { await activarAvisos(); return; }
     if (act === "instalar") {
       if (S.instalar && S.instalar.prompt) { S.instalar.prompt(); }
       return;
@@ -1223,9 +1704,77 @@
       S.items.forEach(function (x) { if (String(x.id) === String(id)) it = x; });
       if (!it) return;
       var nuevoEstado = !it.comprado;
-      var r3 = await DB.editarItem(id, { comprado: nuevoEstado });
+      var cambio = { comprado: nuevoEstado };
+      if (nuevoEstado) {
+        cambio.ultimo_precio = Number(it.precio_estimado || 0);
+        cambio.se_esta_acabando = false;
+      }
+      var r3 = await DB.editarItem(id, cambio);
       if (r3.error) { toast("No se pudo marcar.", true); return; }
-      it.comprado = nuevoEstado; render();
+      it.comprado = nuevoEstado;
+      if (nuevoEstado) { it.ultimo_precio = cambio.ultimo_precio; it.se_esta_acabando = false; }
+      render();
+      return;
+    }
+    if (act === "toggle-acabando") {
+      var it2 = null;
+      S.items.forEach(function (x) { if (String(x.id) === String(id)) it2 = x; });
+      if (!it2) return;
+      var nuevoAcabando = !it2.se_esta_acabando;
+      var rAc = await DB.editarItem(id, { se_esta_acabando: nuevoAcabando });
+      if (rAc.error) { toast("No se pudo marcar. ¿Ya corriste el SQL de la Etapa 2?", true); return; }
+      it2.se_esta_acabando = nuevoAcabando;
+      toast(it2.se_esta_acabando ? "Marcado: se está acabando ⚠️" : "Ya hay suficiente ✅");
+      render();
+      return;
+    }
+    if (act === "repetir-lista") {
+      var orig = null;
+      S.listas.forEach(function (l) { if (String(l.id) === String(id)) orig = l; });
+      if (!orig) return;
+      var rL = await DB.crearLista({
+        usuario_id: S.user.id, titulo: orig.titulo, tipo: orig.tipo,
+        fecha_objetivo: (orig.fecha_objetivo && soloFecha(orig.fecha_objetivo) >= hoyISO()) ? soloFecha(orig.fecha_objetivo) : null,
+        presupuesto: Number(orig.presupuesto || 0)
+      });
+      if (rL.error || !rL.data) { toast("No se pudo repetir la lista.", true); return; }
+      var copiaItems = itemsParaRepetir(itemsDe(orig.id));
+      for (var ci = 0; ci < copiaItems.length; ci++) {
+        copiaItems[ci].lista_id = rL.data.id;
+        copiaItems[ci].usuario_id = S.user.id;
+        await DB.crearItem(copiaItems[ci]);
+      }
+      toast("Lista repetida 🔁 Sin palomitas y con precios de la última vez.");
+      ir("#/lista/" + rL.data.id); cargar();
+      return;
+    }
+    if (act === "estado-idea") {
+      var idea = null;
+      S.ideas.forEach(function (i) { if (String(i.id) === String(id)) idea = i; });
+      if (!idea) return;
+      var nuevoEst = siguienteEstadoIdea(idea.estado);
+      var rEst = await DB.editarIdea(id, { estado: nuevoEst });
+      if (rEst.error) { toast("No se pudo cambiar el estado.", true); return; }
+      idea.estado = nuevoEst;
+      toast("Marcado: " + ESTADO_IDEA_TXT[nuevoEst]);
+      render();
+      return;
+    }
+    if (act === "borrar-persona") {
+      if (!window.confirm("¿Borrar esta persona con sus ideas de regalo?")) return;
+      var rP = await DB.borrarPersona(id);
+      if (rP.error) { toast("No se pudo borrar.", true); return; }
+      S.personas = S.personas.filter(function (p) { return String(p.id) !== String(id); });
+      S.ideas = S.ideas.filter(function (i) { return String(i.persona_id) !== String(id); });
+      toast("Persona borrada."); ir("#/regalos"); render();
+      return;
+    }
+    if (act === "borrar-idea") {
+      if (!window.confirm("¿Borrar esta idea de regalo?")) return;
+      var rI = await DB.borrarIdea(id);
+      if (rI.error) { toast("No se pudo borrar.", true); return; }
+      S.ideas = S.ideas.filter(function (i) { return String(i.id) !== String(id); });
+      toast("Idea borrada."); ir("#/regalos"); render();
       return;
     }
     if (act === "borrar-item") {
@@ -1344,7 +1893,14 @@
     diasFaltantes: diasFaltantes, proximaFecha: proximaFecha, semaforo: semaforo, diasTxt: diasTxt,
     ahorro: ahorro, ahorroTxt: ahorroTxt, totalesLista: totalesLista, ordenarFechas: ordenarFechas,
     ofertaVigente: ofertaVigente, descuento: descuento, rolTexto: rolTexto,
-    telValido: telValido, digitos10: digitos10, waLink: waLink, norm: norm, pesos: pesos, hoyISO: hoyISO
+    telValido: telValido, digitos10: digitos10, waLink: waLink, norm: norm, pesos: pesos, hoyISO: hoyISO,
+    calendarioMexico: calendarioMexico, calendarioProximo: calendarioProximo,
+    tercerDomingoJunio: tercerDomingoJunio, tercerViernesNoviembre: tercerViernesNoviembre,
+    diasFaltantesFecha: diasFaltantesFecha, proximaFechaDe: proximaFechaDe,
+    saldoApartado: saldoApartado, avisosQueTocan: avisosQueTocan,
+    mostrarAvisosLocales: mostrarAvisosLocales, activarAvisos: activarAvisos,
+    siguienteEstadoIdea: siguienteEstadoIdea, itemsParaRepetir: itemsParaRepetir,
+    VAPID_OK: VAPID_OK, DIAS_AVISO: DIAS_AVISO
   };
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
